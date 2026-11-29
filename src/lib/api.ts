@@ -1,4 +1,5 @@
 import type {
+  ChatMessageItem,
   MusicLanguage,
   MusicTrack,
   PlaybackControlMode,
@@ -50,7 +51,12 @@ async function request<T>(url: string, options: RequestInit = {}): Promise<T> {
     try {
       data = JSON.parse(text) as Record<string, unknown>;
     } catch {
-      data = { error: text };
+      const trimmed = text.trim();
+      data = {
+        error: trimmed.startsWith('<')
+          ? `Server returned ${res.status} error.`
+          : trimmed.slice(0, 200),
+      };
     }
   }
 
@@ -230,4 +236,24 @@ export const api = {
       `/api/rooms/${encodeURIComponent(code)}/queue/${encodeURIComponent(trackId)}`,
       { method: 'DELETE' }
     ),
+
+  controlPlayback: (
+    code: string,
+    input: {
+      action: 'play' | 'pause' | 'seek' | 'next' | 'toggle_repeat' | 'report_error';
+      positionSec?: number;
+      repeatTrack?: boolean;
+      trackId?: string;
+    }
+  ) =>
+    request<RoomFullState>(`/api/rooms/${encodeURIComponent(code)}/playback`, {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+
+  sendChat: (code: string, content: string) =>
+    request<{ message: ChatMessageItem }>(`/api/rooms/${encodeURIComponent(code)}/chat`, {
+      method: 'POST',
+      body: JSON.stringify({ content }),
+    }),
 };

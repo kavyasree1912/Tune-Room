@@ -17,7 +17,11 @@ import {
 } from '../src/shared/types.ts';
 import { hashPassword } from './auth.ts';
 
-const dbPath = path.resolve(process.cwd(), process.env.DB_PATH || './data/tuneroom.db');
+const defaultDbPath =
+  process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME
+    ? '/tmp/tuneroom.db'
+    : './data/tuneroom.db';
+const dbPath = path.resolve(process.cwd(), process.env.DB_PATH || defaultDbPath);
 fs.mkdirSync(path.dirname(dbPath), { recursive: true });
 
 export const db = new DatabaseSync(dbPath);

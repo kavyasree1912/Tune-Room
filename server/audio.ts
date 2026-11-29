@@ -235,6 +235,8 @@ export function serveSampleAudio(req: Request, res: Response): void {
   res.setHeader('Accept-Ranges', 'bytes');
   res.setHeader('Cache-Control', 'public, max-age=86400');
 
+  const maxChunkBytes = process.env.VERCEL ? 3_000_000 : totalSize;
+
   if (range) {
     const match = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
     if (!match) {
@@ -242,7 +244,8 @@ export function serveSampleAudio(req: Request, res: Response): void {
       return;
     }
     const start = match[1] ? parseInt(match[1], 10) : 0;
-    const end = match[2] ? Math.min(parseInt(match[2], 10), totalSize - 1) : totalSize - 1;
+    const requestedEnd = match[2] ? Math.min(parseInt(match[2], 10), totalSize - 1) : totalSize - 1;
+    const end = Math.min(requestedEnd, start + maxChunkBytes - 1);
     if (Number.isNaN(start) || Number.isNaN(end) || start > end || start >= totalSize) {
       res.status(416).setHeader('Content-Range', `bytes */${totalSize}`).end();
       return;
@@ -251,6 +254,15 @@ export function serveSampleAudio(req: Request, res: Response): void {
     res.setHeader('Content-Range', `bytes ${start}-${end}/${totalSize}`);
     res.setHeader('Content-Length', String(end - start + 1));
     res.end(wav.subarray(start, end + 1));
+    return;
+  }
+
+  if (totalSize > maxChunkBytes) {
+    const end = maxChunkBytes - 1;
+    res.status(206);
+    res.setHeader('Content-Range', `bytes 0-${end}/${totalSize}`);
+    res.setHeader('Content-Length', String(end + 1));
+    res.end(wav.subarray(0, end + 1));
     return;
   }
 

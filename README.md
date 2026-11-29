@@ -1,18 +1,16 @@
 # TuneRoom — Synchronized Listening Rooms
 
-TuneRoom is a full-stack synchronized music listening room web application where friends join a virtual room and listen to the exact same beat at the exact same moment. Play, pause, seek, repeat, and skip stay synchronized in real time across devices using a server-authoritative WebSocket clock and drift correction.
-
-**Live Preview:** https://ais-pre-wlv7rzj7y2stlqvfglkhfy-988958422357.asia-east1.run.app
+TuneRoom is a full-stack synchronized music listening room web application where friends join a virtual room and listen to the exact same beat at the exact same moment. Play, pause, seek, repeat, and skip stay synchronized across devices using a server-authoritative clock, drift correction, and automatic HTTP sync fallback.
 
 ## Features
 
-- **Synchronized Playback Engine**: Server-authoritative playback state (`isPlaying`, `positionSec`, `updatedAtMs`, monotonic sequence number) with WebSocket `sync:ping` / `sync:pong` clock-offset calibration and smooth playback-rate drift correction (`±350ms` tolerance).
+- **Synchronized Playback Engine**: Server-authoritative playback state (`isPlaying`, `positionSec`, `updatedAtMs`, monotonic sequence number) with WebSocket `sync:ping` / `sync:pong` clock-offset calibration, smooth playback-rate drift correction (`±350ms` tolerance), and automatic HTTP sync fallback on serverless hosts.
 - **Late Joiners & Reconnection Recovery**: Joining late, refreshing mid-song, or recovering from network drops jumps straight to the live beat.
 - **Auth, Guest Join & Profile**: Secure account registration and login (`scrypt` salted password hashing + HMAC-SHA256 tokens), `HttpOnly` session restoration, instant Guest Join, and customizable member profiles.
 - **Rooms Dashboard (`My Room`, `Public Room`, `Join by Code`)**: Create public or private rooms with custom studio backgrounds, unique codes (`TR-XXXX`), and shareable invite links (`/room/TR-XXXX`).
 - **Music Explore & Multi-Language Search (`/music`)**: Search and preview tracks across Telugu, Hindi, Tamil, Malayalam, Kannada, English, and Instrumental catalogs, save favorite tracks, and queue songs directly into an active room.
 - **Collaborative Queue & Repeat**: Add tracks from the Studio Library (streamed as stereo PCM WAV with HTTP `206` byte-range seeking), searched catalog tracks, or custom audio URLs; upvote, downvote, reorder, repeat, and remove tracks with automatic skip on load failures.
-- **Host Controls & Automatic Handoff (`/settings`)**: Hosts can lock/unlock rooms, mute/unmute chat, toggle playback permissions (`Everyone` vs `Host Only`), change room backgrounds, transfer host ownership, remove members, or delete rooms. Disconnecting hosts trigger an 8-second refresh grace period followed by automatic handoff.
+- **Host Controls & Automatic Handoff (`/settings`)**: Hosts can lock/unlock rooms, mute/unmute chat, toggle playback permissions (`Everyone` vs `Host Only`), change room backgrounds, transfer host ownership, remove members, or delete rooms.
 - **Live Chat & Floating Reactions**: Real-time chat with system announcements, rate limiting, and animated floating emoji reactions (`🔥`, `❤️`, `🎧`, `✨`, `🙌`, `🎶`).
 
 ## Tech Stack
@@ -20,6 +18,31 @@ TuneRoom is a full-stack synchronized music listening room web application where
 - **Frontend**: React 19, TypeScript, Tailwind CSS v4, Vite, Lucide Icons
 - **Backend**: Node.js 22, Express 4, `ws` WebSockets, `node:sqlite` (SQLite in WAL mode)
 - **Audio Streaming**: Server-synthesized stereo PCM WAV endpoints with HTTP `Range` support + iTunes catalog preview integration
+- **Deployment**: Full-stack Node (`server.ts`) or Vercel (`vercel.json` + `api/index.ts`)
+
+## Project Structure
+
+```text
+├── api/
+│   └── index.ts                 # Vercel serverless API entrypoint
+├── server/
+│   ├── app.ts                   # Express REST API routes & rate limiting
+│   ├── audio.ts                 # Stereo PCM WAV synthesizer & HTTP Range streaming
+│   ├── auth.ts                  # scrypt password hashing, HMAC-SHA256 tokens & cookies
+│   ├── db.ts                    # SQLite schema, migrations, queries & seed data
+│   ├── music.ts                 # Multi-language music catalog search & aliases
+│   ├── rateLimit.ts             # Sliding-window rate limiters
+│   └── realtime.ts              # WebSocket room sync, chat, reactions & host handoff
+├── src/
+│   ├── components/              # TopNav, RoomDashboardSection, ArtworkImage
+│   ├── context/                 # AuthContext session management
+│   ├── lib/                     # API client & time/code formatting helpers
+│   ├── pages/                   # Landing, Auth, Dashboard, MusicExplore, CreateRoom, Room, RoomSettings, Profile
+│   └── shared/types.ts          # Shared TypeScript interfaces, presets & studio library
+├── server.ts                    # Full-stack Node + WebSocket + Vite entrypoint
+├── vercel.json                  # Vercel build, API rewrite & SPA routing config
+└── package.json                 # Scripts & Node 22.x engine specification
+```
 
 ## Application Routes
 
@@ -34,9 +57,23 @@ TuneRoom is a full-stack synchronized music listening room web application where
 | `/settings`, `/room/:code/settings` | Host-only Room Settings & host profile controls |
 | `/profile` | User profile, bio, avatar color, and guest-to-member upgrade |
 
+## Key API Endpoints
+
+| Method & Path | Description |
+| :--- | :--- |
+| `GET /api/health` | Server health & authoritative clock timestamp |
+| `POST /api/auth/register`, `POST /api/auth/login`, `POST /api/auth/guest` | Authentication & guest sessions |
+| `GET /api/auth/me`, `POST /api/auth/logout`, `PATCH /api/profile` | Session restoration & profile updates |
+| `GET /api/rooms/public`, `GET /api/rooms/mine`, `POST /api/rooms` | Room discovery & creation |
+| `GET /api/rooms/:code`, `PATCH /api/rooms/:code/settings`, `DELETE /api/rooms/:code` | Room state & host settings |
+| `POST /api/rooms/:code/playback`, `POST /api/rooms/:code/chat` | HTTP playback sync & chat fallback |
+| `POST /api/rooms/:code/queue`, `.../vote`, `.../reorder`, `DELETE .../queue/:trackId` | Collaborative queue operations |
+| `GET /api/library`, `GET /api/audio/sample/:slug` | Studio tracks & byte-range WAV audio |
+| `GET /api/music/search`, `GET/POST/DELETE /api/music/saved` | Multi-language catalog search & saved tracks |
+
 ## Demo Login Credentials
 
-Seeded automatically on server startup:
+Seeded automatically on startup:
 
 | Role | Email | Password |
 | :--- | :--- | :--- |
@@ -71,26 +108,21 @@ npm start
 | Variable | Description | Default |
 | :--- | :--- | :--- |
 | `PORT` | HTTP and WebSocket server port | `3000` |
-| `SESSION_SECRET` | HMAC-SHA256 signing key for auth tokens | Ephemeral 32-byte random secret if unset |
-| `DB_PATH` | SQLite database file path | `./data/tuneroom.db` |
+| `SESSION_SECRET` | HMAC-SHA256 signing key for auth tokens | Auto-generated secret stored locally if unset |
+| `DB_PATH` | SQLite database file path | `./data/tuneroom.db` (or `/tmp/tuneroom.db` on Vercel) |
 
-## Push to Git
+## Push to Git & Deploy on Vercel
 
-```bash
-git remote add origin <YOUR_GIT_REPOSITORY_URL>
-git push -u origin main
-```
-
-## Deploying to Vercel
-
-This repository includes `vercel.json` configured for the Vite frontend (`npm run build` -> `dist` with SPA route rewrites):
-
-```bash
-# Using Vercel CLI
-npm i -g vercel
-vercel --prod
-```
-
-Or connect your Git repository directly in the Vercel Dashboard (`Framework Preset: Vite`, `Build Command: npm run build`, `Output Directory: dist`).
-
-> **Note on Backend / WebSockets**: TuneRoom's backend (`server.ts`) uses persistent `ws` WebSockets and local SQLite (`node:sqlite`), which standard Vercel Serverless Functions do not host persistently. Deploying to Vercel builds and serves the static frontend (`dist`); for full-stack real-time sync, run `server.ts` (`npm start`) on a persistent Node.js host (such as Cloud Run, Railway, Render, or Fly.io) and route `/api/*` and WebSocket traffic to that backend.
+1. **Push to GitHub**:
+   ```bash
+   git remote add origin <YOUR_GITHUB_REPO_URL>
+   git push -u origin main
+   ```
+2. **Deploy to Vercel**:
+   - Either run `npx vercel --prod` from your terminal, or import the GitHub repository in [Vercel](https://vercel.com/new) with:
+     - **Framework Preset**: `Vite`
+     - **Build Command**: `npm run build`
+     - **Output Directory**: `dist`
+     - **Node.js Version**: `22.x`
+   - Once deployed, Vercel will generate and display your live `https://<your-project>.vercel.app` URL.
+   - All `/api/*` endpoints run via `api/index.ts`, and Room playback/chat use automatic HTTP sync (`Live HTTP Sync`). Because Vercel serverless instances use ephemeral `/tmp` storage, deploy `server.ts` (`npm start`) on a persistent Node.js host (Railway, Render, Fly.io, or Cloud Run) if you need persistent WebSockets and durable SQLite storage across restarts.

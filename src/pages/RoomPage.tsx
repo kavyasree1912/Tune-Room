@@ -58,7 +58,7 @@ export function RoomPage({ code, navigate }: RoomPageProps) {
   const [roomState, setRoomState] = useState<RoomFullState | null>(null);
   const [loadingRoom, setLoadingRoom] = useState(true);
   const [fatalError, setFatalError] = useState<{ code: string; message: string } | null>(null);
-  const [wsStatus, setWsStatus] = useState<'connecting' | 'connected' | 'reconnecting'>('connecting');
+  const [wsStatus, setWsStatus] = useState<'connecting' | 'connected' | 'reconnecting' | 'http'>('connecting');
   const [rttMs, setRttMs] = useState<number | null>(null);
   const [driftMs, setDriftMs] = useState<number>(0);
 
@@ -68,6 +68,7 @@ export function RoomPage({ code, navigate }: RoomPageProps) {
   const lastSeqRef = useRef<number>(0);
   const lastLoadedTrackIdRef = useRef<string | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
+  const wsConnectedOnceRef = useRef<boolean>(false);
   const reconnectAttemptRef = useRef<number>(0);
   const reconnectTimerRef = useRef<number | null>(null);
   const isSeekingRef = useRef<boolean>(false);
@@ -165,6 +166,7 @@ export function RoomPage({ code, navigate }: RoomPageProps) {
           ws.close();
           return;
         }
+        wsConnectedOnceRef.current = true;
         reconnectAttemptRef.current = 0;
         setWsStatus('connected');
         ws.send(JSON.stringify({ type: 'sync:ping', payload: { clientSendMs: Date.now() } }));
@@ -261,9 +263,16 @@ export function RoomPage({ code, navigate }: RoomPageProps) {
         }
         wsRef.current = null;
         if (unmounted) return;
-        setWsStatus('reconnecting');
         const attempt = reconnectAttemptRef.current;
         reconnectAttemptRef.current += 1;
+
+        // If WebSocket cannot connect at all (e.g. serverless hosts like Vercel), fall back cleanly to HTTP polling
+        if (!wsConnectedOnceRef.current && attempt >= 1) {
+          setWsStatus('http');
+          return;
+        }
+
+        setWsStatus('reconnecting');
         const delay = Math.min(8000, 1000 * Math.pow(2, attempt));
         reconnectTimerRef.current = window.setTimeout(connect, delay);
       };
@@ -287,6 +296,22 @@ export function RoomPage({ code, navigate }: RoomPageProps) {
       }
     };
   }, [user, token, code, fatalError, showToast]);
+
+  // HTTP polling sync when running in serverless HTTP mode
+  useEffect(() => {
+    if (wsStatus !== 'http' || !user || fatalError) return;
+    const poll = window.setInterval(async () => {
+      try {
+        const next = await api.getRoom(code);
+        clockOffsetRef.current = next.serverNowMs - Date.now();
+        lastSeqRef.current = next.playback.seq;
+        setRoomState(next);
+      } catch {
+        // Keep current room state on transient polling blip
+      }
+    }, 3000);
+    return () => window.clearInterval(poll);
+  }, [wsStatus, user, code, fatalError]);
 
   // Helper: calculate authoritative live position from server state + clock offset
   const getExpectedPositionSec = useCallback((state: RoomFullState): number => {
@@ -416,13 +441,23 @@ export function RoomPage({ code, navigate }: RoomPageProps) {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [roomState?.messages.length]);
 
-  const sendWs = (type: string, payload: Record<string, unknown>) => {
-    const ws = wsRef.current;
-    if (!ws || ws.readyState !== WebSocket.OPEN) {
-      showToast('Reconnecting to room... Please wait a moment.', 'error');
-      return;
+  const isWsOpen = () => wsRef.current?.readyState === WebSocket.OPEN;
+
+  const sendRestPlayback = async (input: {
+    action: 'play' | 'pause' | 'seek' | 'next' | 'toggle_repeat' | 'report_error';
+    positionSec?: number;
+    repeatTrack?: boolean;
+    trackId?: string;
+  }) => {
+    if (!roomState) return;
+    try {
+      const next = await api.controlPlayback(roomState.room.code, input);
+      clockOffsetRef.current = next.serverNowMs - Date.now();
+      lastSeqRef.current = next.playback.seq;
+      setRoomState(next);
+    } catch (err) {
+      showToast(err instanceof ApiError ? err.message : 'Unable to sync playback action.', 'error');
     }
-    ws.send(JSON.stringify({ type, payload }));
   };
 
   const handleEnableAutoplay = () => {
@@ -457,11 +492,12 @@ export function RoomPage({ code, navigate }: RoomPageProps) {
       return;
     }
     const currentPos = getExpectedPositionSec(roomState);
-    if (roomState.playback.isPlaying) {
-      sendWs('playback:pause', { positionSec: currentPos });
+    const action = roomState.playback.isPlaying ? 'pause' : 'play';
+    if (action === 'play') setAutoplayBlocked(false);
+    if (isWsOpen()) {
+      wsRef.current!.send(JSON.stringify({ type: `playback:${action}`, payload: { positionSec: currentPos } }));
     } else {
-      setAutoplayBlocked(false);
-      sendWs('playback:play', { positionSec: currentPos });
+      void sendRestPlayback({ action, positionSec: currentPos });
     }
   };
 
@@ -472,7 +508,11 @@ export function RoomPage({ code, navigate }: RoomPageProps) {
       return;
     }
     setDisplayPosSec(nextSec);
-    sendWs('playback:seek', { positionSec: nextSec });
+    if (isWsOpen()) {
+      wsRef.current!.send(JSON.stringify({ type: 'playback:seek', payload: { positionSec: nextSec } }));
+    } else {
+      void sendRestPlayback({ action: 'seek', positionSec: nextSec });
+    }
   };
 
   const handleNext = () => {
@@ -481,7 +521,11 @@ export function RoomPage({ code, navigate }: RoomPageProps) {
       showToast('Only the host can skip tracks in this room.', 'error');
       return;
     }
-    sendWs('playback:next', {});
+    if (isWsOpen()) {
+      wsRef.current!.send(JSON.stringify({ type: 'playback:next', payload: {} }));
+    } else {
+      void sendRestPlayback({ action: 'next' });
+    }
   };
 
   const handleToggleRepeat = () => {
@@ -490,20 +534,71 @@ export function RoomPage({ code, navigate }: RoomPageProps) {
       showToast('Only the host can change repeat mode in this room.', 'error');
       return;
     }
-    sendWs('playback:toggle_repeat', { repeatTrack: !roomState.room.repeatTrack });
+    const nextRepeat = !roomState.room.repeatTrack;
+    if (isWsOpen()) {
+      wsRef.current!.send(JSON.stringify({ type: 'playback:toggle_repeat', payload: { repeatTrack: nextRepeat } }));
+    } else {
+      void sendRestPlayback({ action: 'toggle_repeat', repeatTrack: nextRepeat });
+    }
   };
 
   const handleAudioError = () => {
     if (!roomState?.currentTrack) return;
     showToast(`"${roomState.currentTrack.title}" failed to load — skipping.`, 'error');
-    sendWs('track:report_error', { trackId: roomState.currentTrack.id });
+    if (isWsOpen()) {
+      wsRef.current!.send(JSON.stringify({ type: 'track:report_error', payload: { trackId: roomState.currentTrack.id } }));
+    } else {
+      void sendRestPlayback({ action: 'report_error', trackId: roomState.currentTrack.id });
+    }
   };
 
-  const handleSendChat = (e: React.FormEvent) => {
+  const handleAudioEnded = () => {
+    if (!roomState?.currentTrack || isWsOpen()) return;
+    if (roomState.room.repeatTrack) {
+      void sendRestPlayback({ action: 'play', positionSec: 0 });
+    } else {
+      void sendRestPlayback({ action: 'next' });
+    }
+  };
+
+  const handleSendChat = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!chatInput.trim()) return;
-    sendWs('chat:send', { content: chatInput.trim() });
+    if (!chatInput.trim() || !roomState) return;
+    const text = chatInput.trim();
     setChatInput('');
+    if (isWsOpen()) {
+      wsRef.current!.send(JSON.stringify({ type: 'chat:send', payload: { content: text } }));
+    } else {
+      try {
+        const res = await api.sendChat(roomState.room.code, text);
+        setRoomState((prev) =>
+          prev && !prev.messages.some((m) => m.id === res.message.id)
+            ? { ...prev, messages: [...prev.messages.slice(-99), res.message] }
+            : prev
+        );
+      } catch (err) {
+        showToast(err instanceof ApiError ? err.message : 'Unable to send message.', 'error');
+      }
+    }
+  };
+
+  const handleSendReaction = (emoji: string) => {
+    if (isWsOpen()) {
+      wsRef.current!.send(JSON.stringify({ type: 'reaction:send', payload: { emoji } }));
+    } else if (user) {
+      const burst: ReactionBurst = {
+        id: `${Date.now()}-${Math.random()}`,
+        emoji,
+        userId: user.id,
+        displayName: user.displayName,
+        xPercent: 12 + Math.random() * 76,
+        createdAt: Date.now(),
+      };
+      setReactions((prev) => [...prev.slice(-18), burst]);
+      window.setTimeout(() => {
+        setReactions((prev) => prev.filter((r) => r.id !== burst.id));
+      }, 2500);
+    }
   };
 
   const runModalMusicSearch = useCallback(async (qText: string, lang: MusicLanguage) => {
@@ -771,7 +866,7 @@ export function RoomPage({ code, navigate }: RoomPageProps) {
       </div>
 
       <div className="relative z-10 mx-auto max-w-7xl px-4 sm:px-6 lg:px-8 py-5 sm:py-6">
-        <audio ref={audioRef} preload="auto" onError={handleAudioError} />
+        <audio ref={audioRef} preload="auto" onError={handleAudioError} onEnded={handleAudioEnded} />
 
         {/* Toast Notification */}
         {toast && (
@@ -1000,6 +1095,10 @@ export function RoomPage({ code, navigate }: RoomPageProps) {
                                 ? ` · Δ${driftMs > 0 ? '+' : ''}${driftMs}ms`
                                 : ''
                             }`
+                          : wsStatus === 'http'
+                          ? 'Live HTTP Sync'
+                          : wsStatus === 'connecting'
+                          ? 'Connecting...'
                           : 'Reconnecting...'}
                       </span>
                     </div>
@@ -1147,7 +1246,7 @@ export function RoomPage({ code, navigate }: RoomPageProps) {
                     <button
                       key={emoji}
                       type="button"
-                      onClick={() => sendWs('reaction:send', { emoji })}
+                      onClick={() => handleSendReaction(emoji)}
                       className="w-9 h-9 rounded-lg border border-slate-200 bg-[#F7FAFA] hover:border-[#32BEB9] hover:bg-[#E8F8F7] hover:scale-105 transition-transform flex items-center justify-center text-base cursor-pointer"
                       aria-label={`Send ${emoji} reaction`}
                     >
