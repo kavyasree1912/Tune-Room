@@ -7,3 +7,6 @@ coverage/
 .env*
 !.env.example
 data/
+.aistudio/
+public/assets/aistudio/
+.vercel
